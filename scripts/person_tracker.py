@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, CameraInfo, CompressedImage
 from cv_bridge import CvBridge 
 from rclpy.logging import LoggingSeverity
 from geometry_msgs.msg import PoseStamped
@@ -42,7 +42,7 @@ class ByteParams():
         self.device=device
         self.conf=None #Float test confidence
         self.nms=None # Float test nms threshold
-        self.tsize=None # int test image size
+        self.tsize=416 # int test image size (Optimized for Speed)
         self.fps=30 # int frame rate
         self.fp16=fp16 # Bool action="store_true", help="Adopting mix precision evaluating
         self.fuse=fuse # Bool  action="store_true",help="Fuse conv and bn for testing
@@ -135,37 +135,49 @@ class TrackerByte(Node):
                                                     10)
         self._subscriber_camera_image_depth  
 
-        self._subscriber_aruco_data = self.create_subscription(
-                                        TrackedObject,
-                                        '/person_following_robot/aruco_data',
-                                        self.aruco_data_callback,
-                                        10)
-        self._subscriber_aruco_data 
-
 
         self.publisher_tracked_person = self.create_publisher(
                                         PoseStamped,
                                         'tracked_person/position', 
                                         10)
+        
+        # Publisher for visualization image (Compressed)
+        self.publisher_viz_image = self.create_publisher(
+                                        CompressedImage,
+                                        'tracked_person/visualization/compressed',
+                                        10)
+        
+        # FPS calculation
+        self.fps_start_time = self.get_clock().now()
+        self.fps_frame_count = 0
+        self.current_fps = 0.0
 
-        ## Pyrealsense instrics of the depth camera taken from data sheet
+        # Camera info subscription for dynamic intrinsics (Backup)
+        self._subscriber_camera_info = self.create_subscription(
+                                        CameraInfo,
+                                        '/camera/camera/color/camera_info',
+                                        self.camera_info_callback,
+                                        10)
+        
+        # Initialize with Hardcoded Intrinsics from verification
         self.depth_intrinsic = rs.intrinsics()
-        self.depth_intrinsic.width = 640
-        self.depth_intrinsic.height = 480
-        self.depth_intrinsic.ppx = 322.043121337891
-        self.depth_intrinsic.ppy = 238.831329345703
-        self.depth_intrinsic.fx = 393.181854248047
-        self.depth_intrinsic.fy = 393.181854248047
+        self.depth_intrinsic.width = 424
+        self.depth_intrinsic.height = 240
+        self.depth_intrinsic.ppx = 214.51475524902344
+        self.depth_intrinsic.ppy = 126.34537506103516
+        self.depth_intrinsic.fx = 302.023193359375
+        self.depth_intrinsic.fy = 301.7899475097656
         self.depth_intrinsic.model = rs.distortion.brown_conrady
         self.depth_intrinsic.coeffs = [0.0, 0.0, 0.0, 0.0, 0.0]
 
-        #Tracking leader
+        #Tracking leader - track first person detected
         self.tracked_idx=-1
-        self.aruco_data = {"success": False, "position": [0, 0]}
+        self.target_hist = None  # To store the color histogram of the target
         self.tracked_person_pose = PoseStamped()
 
         self.cvbridge = CvBridge()
         self.robot_stream_colour = None
+        self.robot_stream_depth = None  # Initialize depth stream
         self.predictor=predictor
         self.args=args
         self.exp=exp
@@ -174,12 +186,49 @@ class TrackerByte(Node):
         self.frame_id = 0
         self.results = []
 
+    def camera_info_callback(self, msg):
+        """Callback to update camera intrinsics from CameraInfo topic"""
+        if self.depth_intrinsic is None:
+            self.depth_intrinsic = rs.intrinsics()
+            self.depth_intrinsic.width = msg.width
+            self.depth_intrinsic.height = msg.height
+            self.depth_intrinsic.ppx = msg.k[2]
+            self.depth_intrinsic.ppy = msg.k[5]
+            self.depth_intrinsic.fx = msg.k[0]
+            self.depth_intrinsic.fy = msg.k[4]
+            self.depth_intrinsic.model = rs.distortion.brown_conrady
+            self.depth_intrinsic.coeffs = list(msg.d)
+            self.get_logger().info(f"Updated camera intrinsics: {msg.width}x{msg.height}")
+            # Unsubscribe after getting intrinsics
+            self.destroy_subscription(self._subscriber_camera_info)
+
     def camera_image_raw_callback(self,msg):
         '''
         Raw image of camera
         '''
         self.robot_stream_colour=cv2.cvtColor(self.cvbridge.imgmsg_to_cv2(msg) ,cv2.COLOR_BGR2RGB)
         self.imageflow_demo()
+
+    def compute_histogram(self, bbox):
+        """Compute HSV histogram for a bounding box"""
+        # Ensure bbox is within image bounds
+        h, w, _ = self.robot_stream_colour.shape
+        x1, y1, x2, y2 = bbox
+        x1 = max(0, min(x1, w-1))
+        y1 = max(0, min(y1, h-1))
+        x2 = max(0, min(x2, w-1))
+        y2 = max(0, min(y2, h-1))
+        
+        if x2 <= x1 or y2 <= y1:
+            return None
+            
+        roi = self.robot_stream_colour[y1:y2, x1:x2]
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+        
+        # Calculate histogram (use H and S channels only for color robustness)
+        hist = cv2.calcHist([hsv_roi], [0, 1], None, [180, 256], [0, 180, 0, 256])
+        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+        return hist
 
 
     def camera_image_depth_callback(self,msg):
@@ -194,26 +243,10 @@ class TrackerByte(Node):
         ## The scale of depth pixels is 0.001|  16bit depth, one unit is 1 mm | taken from data sheet 
         self.robot_stream_depth = np.array(robot_stream_depth, dtype=np.uint16)*0.001
 
-    def aruco_data_callback(self,msg):
-        '''
-        Callback function for the aruco marker data
-
-        Params
-        -------
-        msg.name    : The name aruco
-        msg.id      : Id of the aruco 
-        msg.success : Success status of detecting 
-        msg.position: position on the frame 
-        
-        '''
-       
-        self.aruco_data["success"]=msg.success
-        self.aruco_data["position"]=msg.position 
-
     def check_leader(self,tracked_bboxs,ids):
         '''
-        Check if the people in the bounding box is also marked with an 
-        aruco marker a leader
+        Track the first person detected. Once a person is being tracked,
+        continue tracking that same person ID.
 
         Parameters
         ----------
@@ -225,32 +258,78 @@ class TrackerByte(Node):
         '''
         bbox=[]  
         lead_idx=None
-        #Check if the tracked leader id is still avaialble 
+        
+        # Check if the tracked leader id is still available 
         for index,id in enumerate(ids):
             if id==self.tracked_idx:
                 lead_idx=index
-        ## If leader is unknown and marker is available look for leader
-        if (lead_idx is None) and (self.aruco_data["success"]==True):
-            aruco_center=[int(self.aruco_data["position"][0]),int(self.aruco_data["position"][1])]                
-            for index,id in enumerate(ids):
-                x1=(tracked_bboxs[index][0])
-                y1=(tracked_bboxs[index][1])
-                w=(tracked_bboxs[index][2])
-                h=(tracked_bboxs[index][3]) 
-                if (aruco_center[0]>=x1) and (aruco_center[0]<=(x1+w)) and (aruco_center[1]>=y1) and (aruco_center[1]<=(y1+h)):
-                    bbox=[[int(x1),int(y1)],[int(x1+w),int(y1+h)]]   
-                    self.tracked_idx=id
-                    self.get_logger().info(f"Found man {id}")       
-        #Get the bounding box coordinates of the leader
-        elif lead_idx is not None:                    
+                break
+        
+        # IMPORTANT: HISTOGRAM RE-IDENTIFICATION
+        
+        # 1. Update histogram if we are tracking someone
+        if lead_idx is not None:
+            # We found our tracked ID. Update its histogram (adaptive)
+            x1=int(tracked_bboxs[lead_idx][0])
+            y1=int(tracked_bboxs[lead_idx][1])
+            w=int(tracked_bboxs[lead_idx][2])
+            h=int(tracked_bboxs[lead_idx][3]) 
+            curr_hist = self.compute_histogram([x1, y1, x1+w, y1+h])
+            if curr_hist is not None:
+                if self.target_hist is None:
+                    self.target_hist = curr_hist
+                else:
+                    # Rolling update (keep 90% old, 10% new to adapt slowly)
+                    self.target_hist = cv2.addWeighted(self.target_hist, 0.9, curr_hist, 0.1, 0)
+        
+        # 2. If lost, search for matching histogram in current candidates
+        if lead_idx is None and self.tracked_idx != -1 and self.target_hist is not None:
+            best_match_score = 0.0
+            best_match_idx = -1
+            
+            for index, id in enumerate(ids):
+                # Compute hist for this candidate
+                x1=int(tracked_bboxs[index][0])
+                y1=int(tracked_bboxs[index][1])
+                w=int(tracked_bboxs[index][2])
+                h=int(tracked_bboxs[index][3])
+                cand_hist = self.compute_histogram([x1, y1, x1+w, y1+h])
+                
+                if cand_hist is not None:
+                    # Compare: Correlation method (0 to 1, 1 is perfect)
+                    score = cv2.compareHist(self.target_hist, cand_hist, cv2.HISTCMP_CORREL)
+                    if score > best_match_score:
+                        best_match_score = score
+                        best_match_idx = index
+                        
+            # Threshold for re-identification (e.g. 0.5 correlation)
+            if best_match_score > 0.5:
+                lead_idx = best_match_idx
+                self.tracked_idx = ids[lead_idx]  # UPDATE ID to the new one
+                self.get_logger().info(f"RE-ACQUIRED TARGET! Match Score: {best_match_score:.2f}. New ID: {self.tracked_idx}")
+            else:
+                pass # Still lost
+
+        # 3. Initial Lock (if no one tracked)
+        if self.tracked_idx == -1:
+            # Only pick a new target if we aren't tracking anyone
+            if len(ids) > 0:
+                lead_idx = 0
+                self.tracked_idx = ids[0]
+                self.get_logger().info(f"CAPTURED TARGET: Locked onto person with ID {self.tracked_idx}")
+        
+        # Get the bounding box coordinates of the leader
+        if lead_idx is not None:                    
             x1=int(tracked_bboxs[lead_idx][0])
             y1=int(tracked_bboxs[lead_idx][1])
             w=int(tracked_bboxs[lead_idx][2])
             h=int(tracked_bboxs[lead_idx][3]) 
             bbox=[[x1,y1],[x1+w,y1+h]]
-        #If leader is not visible    
+            self.last_seen_time = self.get_clock().now()
         else:
-            self.get_logger().info(f"Lost track of leader")
+            # Target lost, but we keep self.tracked_idx to prevent switching
+            pass
+            
         return bbox
 
     def get_position(self,tracked_bbox):
@@ -268,18 +347,58 @@ class TrackerByte(Node):
         position [x,y,z] the 3D coordinates of pixels p1,p2 the 3D points in camera frame 
         
         '''
+        # Check if depth data is available
+        if self.robot_stream_depth is None or self.depth_intrinsic is None:
+            return None
+            
         #Clipping bbox cooridinates outside the frame
-        l= (self.robot_stream_depth.shape)[0]
-        w= (self.robot_stream_depth.shape)[1]
-        x1=np.clip(tracked_bbox[0][0],0,w-1)
-        x2=np.clip(tracked_bbox[0][1],0,w-1)
-        y1=np.clip(tracked_bbox[1][0],0,l-1)
-        y2=np.clip(tracked_bbox[1][1],0,l-1)
-        x= int((x1+x2)/2)
-        y= int((y1+y2)/2)       
-        depth=self.robot_stream_depth[y,x]             
+        # Coordinate Scaling due to resolution mismatch (RGB: 424x240, Depth: 480x270)
+        # We need to map the RGB bbox coordinates to the Depth image coordinates
+        depth_h, depth_w = self.robot_stream_depth.shape[:2]
+        rgb_h, rgb_w = self.robot_stream_colour.shape[:2]
+        
+        # Calculate center of RGB bbox first
+        x = int((tracked_bbox[0][0] + tracked_bbox[1][0]) / 2)
+        y = int((tracked_bbox[0][1] + tracked_bbox[1][1]) / 2)
+        x1 = tracked_bbox[0][0]
+        x2 = tracked_bbox[1][0]
+        y1 = tracked_bbox[1][1]
+        y2 = tracked_bbox[1][1]
+        
+        scale_x = depth_w / rgb_w
+        scale_y = depth_h / rgb_h
+        
+        # Scale the center point
+        depth_x = int(x * scale_x)
+        depth_y = int(y * scale_y)
+        
+        # Scale the ROI dimensions
+        roi_w = max(1, int(((x2-x1) * 0.2) * scale_x))
+        roi_h = max(1, int(((y2-y1) * 0.2) * scale_y))
+        
+        roi_x1 = max(0, depth_x - roi_w // 2)
+        roi_x2 = min(depth_w, depth_x + roi_w // 2)
+        roi_y1 = max(0, depth_y - roi_h // 2)
+        roi_y2 = min(depth_h, depth_y + roi_h // 2)
+        
+        if roi_x2 > roi_x1 and roi_y2 > roi_y1:
+            depth_roi = self.robot_stream_depth[roi_y1:roi_y2, roi_x1:roi_x2]
+            # Filter out zeros (invalid depth)
+            valid_depths = depth_roi[depth_roi > 0]
+            
+            if len(valid_depths) > 0:
+                depth = np.median(valid_depths)
+                depth = 0.0
+        else:
+            # Fallback to center pixel (scaled)
+            depth_x = min(depth_w - 1, max(0, depth_x))
+            depth_y = min(depth_h - 1, max(0, depth_y))
+            depth = self.robot_stream_depth[depth_y, depth_x]
+
         pixel_point=[float(x),float(y)]
         position=rs.rs2_deproject_pixel_to_point(self.depth_intrinsic ,pixel_point,depth)
+        
+        self.get_logger().info(f"Pixel: {pixel_point}, Depth: {depth:.3f}, 3D: {position}, Intrinsics: {self.depth_intrinsic.width}x{self.depth_intrinsic.height}, fx={self.depth_intrinsic.fx}, ppx={self.depth_intrinsic.ppx}")
         
         return position
 
@@ -312,35 +431,76 @@ class TrackerByte(Node):
                 if len(tracked_bbox)>0:
                     cv2.rectangle(self.robot_stream_colour,tracked_bbox[0],tracked_bbox[1], (255,0,0), 2, 1)
                     tracked_position=self.get_position(tracked_bbox)
-                    print_pos=str(round(tracked_position[2],2))+" m"
-                    cv2.putText(self.robot_stream_colour, print_pos, (tracked_bbox[0][0]+10,tracked_bbox[0][1]),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.75,(0,2550,0),2)
-                    center=(int((tracked_bbox[0][0]+tracked_bbox[1][0])/2),int((tracked_bbox[0][1]+tracked_bbox[1][1])/2))
-                    cv2.circle(self.robot_stream_colour, center, 4, (0,255,2), 2)
+                    
+                    # Only publish and display if we have depth data
+                    if tracked_position is not None:
+                        print_pos=str(round(tracked_position[2],2))+" m"
+                        cv2.putText(self.robot_stream_colour, print_pos, (tracked_bbox[0][0]+10,tracked_bbox[0][1]),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.75,(0,255,0),2)
+                        center=(int((tracked_bbox[0][0]+tracked_bbox[1][0])/2),int((tracked_bbox[0][1]+tracked_bbox[1][1])/2))
+                        cv2.circle(self.robot_stream_colour, center, 4, (0,255,0), 2)
 
-                    self.tracked_person_pose.header.stamp = self.get_clock().now().to_msg()
-                    self.tracked_person_pose.header.frame_id = "base_link"
+                        self.tracked_person_pose.header.stamp = self.get_clock().now().to_msg()
+                        self.tracked_person_pose.header.frame_id = "base_link"
 
-                    self.tracked_person_pose.pose.position.x = tracked_position[0]
-                    self.tracked_person_pose.pose.position.y = tracked_position[1]
-                    self.tracked_person_pose.pose.position.z = tracked_position[2]
+                        self.tracked_person_pose.pose.position.x = tracked_position[0]
+                        self.tracked_person_pose.pose.position.y = tracked_position[1]
+                        self.tracked_person_pose.pose.position.z = tracked_position[2]
 
-                    self.tracked_person_pose.pose.orientation.x = 0.0
-                    self.tracked_person_pose.pose.orientation.y = 0.0
-                    self.tracked_person_pose.pose.orientation.z = 0.0
-                    self.tracked_person_pose.pose.orientation.w = 1.0
-                    self.publisher_tracked_person.publish(self.tracked_person_pose)
+                        self.tracked_person_pose.pose.orientation.x = 0.0
+                        self.tracked_person_pose.pose.orientation.y = 0.0
+                        self.tracked_person_pose.pose.orientation.z = 0.0
+                        self.tracked_person_pose.pose.orientation.w = 1.0
+                        self.publisher_tracked_person.publish(self.tracked_person_pose)
+                    else:
+                        # Show that we're tracking but waiting for depth
+                        cv2.putText(self.robot_stream_colour, "Waiting for depth data", (tracked_bbox[0][0]+10,tracked_bbox[0][1]),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.75,(255,255,0),2)
+
 
                 else:
-                    cv2.putText(self.robot_stream_colour, "Leader not found", (100,80), 
+                    cv2.putText(self.robot_stream_colour, "No person being tracked", (100,80), 
                             cv2.FONT_HERSHEY_SIMPLEX, 0.75,(0,0,255),2)
 
 
 
             else:
                 self.timer.toc()
-            cv2.imshow("Tracked",self.robot_stream_colour)
-            cv2.waitKey(1)
+            
+            
+            # Calculate FPS
+            self.fps_frame_count += 1
+            now = self.get_clock().now()
+            dt = (now - self.fps_start_time).nanoseconds / 1e9
+            if dt > 1.0:
+                self.current_fps = self.fps_frame_count / dt
+                self.fps_frame_count = 0
+                self.fps_start_time = now
+                self.get_logger().info(f"Tracker FPS: {self.current_fps:.2f}")
+
+            # Draw FPS on image
+            cv2.putText(self.robot_stream_colour, f"FPS: {self.current_fps:.1f}", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+            # Publish visualization image as CompressedImage (JPEG)
+            # Resize first
+            h, w = self.robot_stream_colour.shape[:2]
+            scale = 640.0 / w
+            new_h = int(h * scale)
+            viz_img_small = cv2.resize(self.robot_stream_colour, (640, new_h))
+            
+            # Compress to JPEG
+            viz_msg = CompressedImage()
+            viz_msg.header.stamp = self.get_clock().now().to_msg()
+            viz_msg.header.frame_id = "camera_color_optical_frame"
+            viz_msg.format = "jpeg"
+            viz_msg.data = np.array(cv2.imencode('.jpg', viz_img_small)[1]).tobytes()
+            
+            self.publisher_viz_image.publish(viz_msg)
+            
+            # Optional: Keep OpenCV window for local display (comment out if not needed)
+            # cv2.imshow("Tracked",self.robot_stream_colour)
+            # cv2.waitKey(1)
         else:
             pass
         self.frame_id += 1
@@ -363,9 +523,17 @@ def main(args=None):
     library_path=get_path()
     experiment_file=osp.join(library_path,'exps/example/mot/yolox_tiny_mix_det.py')
     model_file=osp.join(library_path,'pretrained/bytetrack_tiny_mot17.pth.tar')
-    device="gpu"
-    fp16=True
-    fuse=True
+    
+    # Auto-detect GPU availability and use it if possible
+    use_cuda = torch.cuda.is_available()
+    device = "gpu" if use_cuda else "cpu"
+    fp16 = use_cuda  # Enable FP16 only on GPU
+    fuse = True
+    
+    rclpy.logging._root_logger.log(
+        f"Using device: {device.upper()} (CUDA available: {use_cuda})",
+        LoggingSeverity.INFO
+    )
    
     args=ByteParams(exp_file=experiment_file,
                     model_file=model_file,

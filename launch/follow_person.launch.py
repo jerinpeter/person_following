@@ -51,7 +51,12 @@ def generate_launch_description():
     person_tracker=Node(
     package="person_following_robot",
     executable="person_tracker.py",
-    namespace="person_following_robot"
+    namespace="person_following_robot",
+    remappings=[
+        ('/camera/color/image_raw', '/camera/realsense2_camera_node/color/image_raw'),
+        ('/camera/aligned_depth_to_color/image_raw', '/camera/realsense2_camera_node/depth/image_rect_raw'),
+        ('/camera/camera/color/camera_info', '/camera/realsense2_camera_node/color/camera_info')
+    ]
     )
 
     ld.add_action(tf_broadcaster)

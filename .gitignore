@@ -1,14 +1,10 @@
-# Environments
-.env
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-#vscode
-.vscode/
-
-#Other files
 build/
+install/
+log/
+*.pyc
+__pycache__/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

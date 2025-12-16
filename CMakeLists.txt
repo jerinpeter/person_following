@@ -43,31 +43,33 @@ include_directories(include)
 
 # Create Cpp executable
 add_executable(minimal_cpp_pub src/minimal_cpp_pub.cpp)
-ament_target_dependencies(minimal_cpp_pub rclcpp) 
+ament_target_dependencies(minimal_cpp_pub rclcpp std_msgs) 
 # Install Cpp executables
 install(TARGETS
   minimal_cpp_pub
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# Generate custom msg and srv first
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/Object.msg"
+  "msg/ObjectList.msg"
+  "msg/TrackedObject.msg"
+ )
+
 # Install Python modules
-ament_python_install_package(${PROJECT_NAME})
+# NOTE: Commenting this out because rosidl_generate_interfaces already creates
+# a Python package with the same name for the message types
+# ament_python_install_package(${PROJECT_NAME})
 # Install Python executables
 install(PROGRAMS
   scripts/tf_static_transformer.py
   scripts/aruco_detector.py
   scripts/test_script.py
   scripts/person_tracker.py
+  scripts/person_follower.py
   DESTINATION lib/${PROJECT_NAME}
 )
-
-# Instal custom msg and srv
-
-rosidl_generate_interfaces(${PROJECT_NAME}
-  "msg/Object.msg"
-  "msg/ObjectList.msg"
-  "msg/TrackedObject.msg"
- )
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
